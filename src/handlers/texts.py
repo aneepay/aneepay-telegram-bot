@@ -1,0 +1,20 @@
+"""User-facing message texts."""
+
+START_INSTRUCTION = "Open the merchant link to proceed with payment."
+PAY_BUTTON = "Pay"
+
+PAYMENT_PENDING = "Payment is awaiting completion. Press 'Pay' to continue."
+PAYMENT_PAID = "Payment received. Access will be granted shortly."
+PAYMENT_GRANTED_WITH_INVITE = "Access granted. Join link: {invite_link}"
+PAYMENT_GRANTED_NO_INVITE = "Access granted."
+PAYMENT_REVOKED = "Access revoked."
+PAYMENT_REFUNDED = "Payment refunded; access was not granted."
+PAYMENT_EXPIRED = "Payment expired. Open the merchant link to start a new payment."
+NO_PAYMENTS = "You have no payments yet."
+
+LINK_NOT_OWNED = "The link was not found or is not available for your account."
+LINK_NOT_FOUND = "Link not found."
+LINK_UNAVAILABLE = "The link has expired or is closed."
+RATE_LIMITED = "Too many requests. Please try again later."
+API_UNAVAILABLE = "The payment service is temporarily unavailable. Please try again later."
+INVALID_REQUEST = "Could not process the request. Please try again later."
