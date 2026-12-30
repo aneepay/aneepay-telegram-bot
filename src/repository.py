@@ -1,6 +1,7 @@
 """SQLite repository for payments and webhook events."""
 
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -18,6 +19,15 @@ class PaymentStatus(StrEnum):
     REVOKED = "revoked"
     EXPIRED = "expired"
     REFUNDED = "refunded"
+
+
+class WebhookEventStatus(StrEnum):
+    """Processing status of a stored webhook event."""
+
+    RECEIVED = "received"
+    PROCESSED = "processed"
+    FAILED = "failed"
+    IGNORED = "ignored"
 
 
 ACTIVE_STATUSES = (PaymentStatus.PENDING, PaymentStatus.PAID, PaymentStatus.GRANTED)
@@ -43,6 +53,19 @@ _SELECT_LATEST_PAYMENT = """
              updated_at DESC, created_at DESC, rowid DESC
     LIMIT 1
 """
+_SELECT_WEBHOOK_EVENT = """
+    SELECT event_id, event_type, payment_id, raw_body, received_at, status,
+           attempts, last_error, processed_at
+    FROM webhook_events WHERE event_id = ?
+"""
+_SELECT_PENDING_WEBHOOK_EVENTS = """
+    SELECT event_id, event_type, payment_id, raw_body, received_at, status,
+           attempts, last_error, processed_at
+    FROM webhook_events
+    WHERE status IN ('received', 'failed') AND attempts < ?
+    ORDER BY received_at ASC, rowid ASC
+    LIMIT ?
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +80,21 @@ class Payment:
     status: PaymentStatus
     created_at: int
     updated_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookEvent:
+    """Stored webhook event awaiting or after processing."""
+
+    event_id: str
+    event_type: str
+    payment_id: str
+    raw_body: bytes
+    received_at: int
+    status: WebhookEventStatus
+    attempts: int
+    last_error: str | None
+    processed_at: int | None
 
 
 class ActivePaymentExistsError(RuntimeError):
@@ -86,6 +124,20 @@ def _row_to_payment(row: aiosqlite.Row) -> Payment:
     )
 
 
+def _row_to_webhook_event(row: aiosqlite.Row) -> WebhookEvent:
+    return WebhookEvent(
+        event_id=row["event_id"],
+        event_type=row["event_type"],
+        payment_id=row["payment_id"],
+        raw_body=bytes(row["raw_body"]),
+        received_at=row["received_at"],
+        status=WebhookEventStatus(row["status"]),
+        attempts=row["attempts"],
+        last_error=row["last_error"],
+        processed_at=row["processed_at"],
+    )
+
+
 async def _fetch_payment(
     connection: aiosqlite.Connection,
     query: str,
@@ -97,6 +149,18 @@ async def _fetch_payment(
     finally:
         await cursor.close()
     return _row_to_payment(row) if row is not None else None
+
+
+async def _fetch_webhook_event(
+    connection: aiosqlite.Connection,
+    event_id: str,
+) -> WebhookEvent | None:
+    cursor = await connection.execute(_SELECT_WEBHOOK_EVENT, (event_id,))
+    try:
+        row = await cursor.fetchone()
+    finally:
+        await cursor.close()
+    return _row_to_webhook_event(row) if row is not None else None
 
 
 class Repository:
@@ -278,3 +342,177 @@ class Repository:
                 _SELECT_PAYMENT_BY_ID,
                 (payment_id,),
             )
+
+    async def transition_status(
+        self,
+        payment_id: str,
+        allowed_from: Iterable[PaymentStatus],
+        new_status: PaymentStatus,
+        *,
+        now: int | None = None,
+    ) -> Payment | None:
+        """Update status only when the current status is in allowed_from."""
+        allowed = tuple(status.value for status in allowed_from)
+        if not allowed:
+            return None
+        timestamp = _timestamp(now)
+        placeholders = ", ".join("?" for _ in allowed)
+        query = (
+            "UPDATE payments SET status = ?, updated_at = ? "  # noqa: S608
+            f"WHERE payment_id = ? AND status IN ({placeholders})"
+        )
+        async with self._database.transaction() as connection:
+            cursor = await connection.execute(
+                query,
+                (new_status.value, timestamp, payment_id, *allowed),
+            )
+            updated = cursor.rowcount == 1
+            await cursor.close()
+            if not updated:
+                return None
+            return await _fetch_payment(connection, _SELECT_PAYMENT_BY_ID, (payment_id,))
+
+    async def grant_with_invite(
+        self,
+        payment_id: str,
+        invite_link: str,
+        invite_expires_at: int,
+        *,
+        now: int | None = None,
+    ) -> Payment | None:
+        """Persist an invite and grant access for a paid payment."""
+        timestamp = _timestamp(now)
+        async with self._database.transaction() as connection:
+            cursor = await connection.execute(
+                """
+                UPDATE payments
+                SET invite_link = ?, invite_expires_at = ?, status = ?, updated_at = ?
+                WHERE payment_id = ? AND status = ?
+                """,
+                (
+                    invite_link,
+                    invite_expires_at,
+                    PaymentStatus.GRANTED.value,
+                    timestamp,
+                    payment_id,
+                    PaymentStatus.PAID.value,
+                ),
+            )
+            updated = cursor.rowcount == 1
+            await cursor.close()
+            if not updated:
+                return None
+            return await _fetch_payment(connection, _SELECT_PAYMENT_BY_ID, (payment_id,))
+
+    async def ping(self) -> bool:
+        """Return whether the database responds to a simple query."""
+        try:
+            async with self._database.read() as connection:
+                cursor = await connection.execute("SELECT 1")
+                try:
+                    row = await cursor.fetchone()
+                finally:
+                    await cursor.close()
+        except Exception:  # noqa: BLE001
+            return False
+        return row is not None and row[0] == 1
+
+    async def insert_webhook_event(
+        self,
+        event_id: str,
+        event_type: str,
+        payment_id: str,
+        raw_body: bytes,
+        *,
+        now: int | None = None,
+    ) -> bool:
+        """Insert a webhook event atomically, returning False for duplicates."""
+        timestamp = _timestamp(now)
+        async with self._database.transaction() as connection:
+            cursor = await connection.execute(
+                """
+                INSERT OR IGNORE INTO webhook_events (
+                    event_id, event_type, payment_id, raw_body, received_at, status, attempts
+                ) VALUES (?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    event_id,
+                    event_type,
+                    payment_id,
+                    raw_body,
+                    timestamp,
+                    WebhookEventStatus.RECEIVED.value,
+                ),
+            )
+            inserted = cursor.rowcount == 1
+            await cursor.close()
+        return inserted
+
+    async def get_webhook_event(self, event_id: str) -> WebhookEvent | None:
+        """Return a webhook event by event id."""
+        async with self._database.read() as connection:
+            return await _fetch_webhook_event(connection, event_id)
+
+    async def get_pending_webhook_events(self, max_attempts: int, *, limit: int = 100) -> list[WebhookEvent]:
+        """Return received or failed events that still have attempts left."""
+        async with self._database.read() as connection:
+            cursor = await connection.execute(_SELECT_PENDING_WEBHOOK_EVENTS, (max_attempts, limit))
+            try:
+                rows = await cursor.fetchall()
+            finally:
+                await cursor.close()
+        return [_row_to_webhook_event(row) for row in rows]
+
+    async def mark_webhook_event_processed(
+        self,
+        event_id: str,
+        status: WebhookEventStatus,
+        *,
+        now: int | None = None,
+    ) -> WebhookEvent | None:
+        """Mark a webhook event as processed or ignored."""
+        if status not in {WebhookEventStatus.PROCESSED, WebhookEventStatus.IGNORED}:
+            raise ValueError("Final status must be processed or ignored")
+        timestamp = _timestamp(now)
+        async with self._database.transaction() as connection:
+            cursor = await connection.execute(
+                """
+                UPDATE webhook_events
+                SET status = ?, processed_at = ?, last_error = NULL
+                WHERE event_id = ? AND status IN ('received', 'failed')
+                """,
+                (status.value, timestamp, event_id),
+            )
+            updated = cursor.rowcount == 1
+            await cursor.close()
+            if not updated:
+                return None
+            return await _fetch_webhook_event(connection, event_id)
+
+    async def record_webhook_event_failure(
+        self,
+        event_id: str,
+        error: str,
+        *,
+        exhausted: bool,
+        now: int | None = None,
+    ) -> WebhookEvent | None:
+        """Increment attempts and store the latest processing error."""
+        timestamp = _timestamp(now)
+        async with self._database.transaction() as connection:
+            cursor = await connection.execute(
+                """
+                UPDATE webhook_events
+                SET attempts = attempts + 1,
+                    last_error = ?,
+                    status = CASE WHEN ? THEN 'failed' ELSE status END,
+                    processed_at = CASE WHEN ? THEN ? ELSE processed_at END
+                WHERE event_id = ? AND status IN ('received', 'failed')
+                """,
+                (error[:1000], int(exhausted), int(exhausted), timestamp, event_id),
+            )
+            updated = cursor.rowcount == 1
+            await cursor.close()
+            if not updated:
+                return None
+            return await _fetch_webhook_event(connection, event_id)
