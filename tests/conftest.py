@@ -16,7 +16,9 @@ from src.api.models import LinkOut, PreparedPaymentOut
 from src.core.config import Settings
 from src.core.db import Database
 from src.repository import Repository
+from src.services.invites import InviteService
 from src.services.payments import PaymentService
+from src.services.revoke import RevokeService
 
 DEFAULT_PAYMENT_ID = UUID("550e8400-e29b-41d4-a716-446655440000")
 
@@ -132,18 +134,81 @@ async def database(tmp_path: Path):
         await db.close()
 
 
+class FakeBot:
+    """Configurable stand-in for aiogram Bot Telegram operations."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+        self.create_error: Exception | None = None
+        self.create_errors: list[Exception] = []
+        self.revoke_error: Exception | None = None
+        self.ban_error: Exception | None = None
+        self.unban_error: Exception | None = None
+        self.send_error: Exception | None = None
+        self.invite_counter = 0
+        self.invite_links: list[str] = []
+
+    async def create_chat_invite_link(self, **kwargs: object) -> SimpleNamespace:
+        self.calls.append(("create_chat_invite_link", kwargs))
+        if self.create_errors:
+            raise self.create_errors.pop(0)
+        if self.create_error is not None:
+            raise self.create_error
+        self.invite_counter += 1
+        link = "https://t.me/+invite" if self.invite_counter == 1 else f"https://t.me/+invite-{self.invite_counter}"
+        self.invite_links.append(link)
+        return SimpleNamespace(invite_link=link, expire_date=kwargs.get("expire_date"))
+
+    async def revoke_chat_invite_link(self, **kwargs: object) -> bool:
+        self.calls.append(("revoke_chat_invite_link", kwargs))
+        if self.revoke_error is not None:
+            raise self.revoke_error
+        return True
+
+    async def send_message(self, **kwargs: object) -> SimpleNamespace:
+        self.calls.append(("send_message", kwargs))
+        if self.send_error is not None:
+            raise self.send_error
+        return SimpleNamespace(message_id=1)
+
+    async def ban_chat_member(self, **kwargs: object) -> bool:
+        self.calls.append(("ban_chat_member", kwargs))
+        if self.ban_error is not None:
+            raise self.ban_error
+        return True
+
+    async def unban_chat_member(self, **kwargs: object) -> bool:
+        self.calls.append(("unban_chat_member", kwargs))
+        if self.unban_error is not None:
+            raise self.unban_error
+        return True
+
+    @property
+    def call_names(self) -> list[str]:
+        return [name for name, _kwargs in self.calls]
+
+    def calls_named(self, name: str) -> list[dict[str, object]]:
+        return [kwargs for call_name, kwargs in self.calls if call_name == name]
+
+
 @pytest_asyncio.fixture
 async def payment_env(tmp_path: Path, settings: Settings, fake_api: FakeAneepayApiClient):
     db = Database(settings.db_path)
     await db.connect()
     repository = Repository(db)
     service = PaymentService(repository, fake_api, settings)  # type: ignore[arg-type]
+    bot = FakeBot()
+    invite_service = InviteService(repository, bot, settings)  # type: ignore[arg-type]
+    revoke_service = RevokeService(repository, bot, settings)  # type: ignore[arg-type]
     env = SimpleNamespace(
         settings=settings,
         database=db,
         repository=repository,
         api=fake_api,
         service=service,
+        bot=bot,
+        invite_service=invite_service,
+        revoke_service=revoke_service,
     )
     try:
         yield env

@@ -18,6 +18,7 @@ from src.repository import PaymentStatus
 from tests.conftest import DEFAULT_PAYMENT_ID, FakeMessage, make_link
 
 SECOND_PAYMENT_ID = UUID("11111111-2222-3333-4444-555555555555")
+FUTURE_EXPIRY = 4_102_444_800
 
 
 def _start(msg: FakeMessage, env, slug: str | None = None) -> None:
@@ -26,6 +27,7 @@ def _start(msg: FakeMessage, env, slug: str | None = None) -> None:
         command=CommandObject(command="start", args=slug),
         settings=env.settings,
         payment_service=env.service,
+        invite_service=env.invite_service,
     )
 
 
@@ -34,6 +36,7 @@ def _status(msg: FakeMessage, env) -> None:
         message=msg,
         settings=env.settings,
         payment_service=env.service,
+        invite_service=env.invite_service,
     )
 
 
@@ -112,16 +115,17 @@ async def test_start_returns_existing_granted_invite_without_api_calls(payment_e
     payment_id = str(DEFAULT_PAYMENT_ID)
     await payment_env.repository.create_payment(payment_id, "demo", 42, now=1000)
     await payment_env.repository.update_status(payment_id, PaymentStatus.GRANTED, now=1001)
-    await payment_env.repository.set_invite(payment_id, "https://t.me/+invite", 5000, now=1002)
+    await payment_env.repository.set_invite(payment_id, "https://t.me/+invite", FUTURE_EXPIRY, now=1002)
     msg = FakeMessage(user_id=42)
 
     await _start(msg, payment_env, "demo")
 
     assert payment_env.api.calls == []
+    assert payment_env.bot.calls == []
     assert msg.last_text == texts.PAYMENT_GRANTED_WITH_INVITE.format(invite_link="https://t.me/+invite")
 
 
-async def test_start_returns_paid_processing_state(payment_env) -> None:
+async def test_start_paid_payment_creates_and_sends_invite(payment_env) -> None:
     payment_id = str(DEFAULT_PAYMENT_ID)
     await payment_env.repository.create_payment(payment_id, "demo", 42, now=1000)
     await payment_env.repository.update_status(payment_id, PaymentStatus.PAID, now=1001)
@@ -130,7 +134,30 @@ async def test_start_returns_paid_processing_state(payment_env) -> None:
     await _start(msg, payment_env, "demo")
 
     assert payment_env.api.calls == []
-    assert msg.last_text == texts.PAYMENT_PAID
+    assert msg.last_text == texts.PAYMENT_GRANTED_WITH_INVITE.format(invite_link="https://t.me/+invite")
+    payment = await payment_env.repository.get_payment(payment_id)
+    assert payment is not None
+    assert payment.status == PaymentStatus.GRANTED
+    assert payment.invite_link == "https://t.me/+invite"
+    assert payment_env.bot.call_names == ["create_chat_invite_link"]
+
+
+async def test_start_reissues_expired_granted_invite(payment_env) -> None:
+    payment_id = str(DEFAULT_PAYMENT_ID)
+    await payment_env.repository.create_payment(payment_id, "demo", 42, now=1000)
+    await payment_env.repository.update_status(payment_id, PaymentStatus.GRANTED, now=1001)
+    await payment_env.repository.set_invite(payment_id, "https://t.me/+old", 5000, now=1002)
+    msg = FakeMessage(user_id=42)
+
+    await _start(msg, payment_env, "demo")
+
+    assert payment_env.bot.call_names == ["revoke_chat_invite_link", "create_chat_invite_link"]
+    assert payment_env.bot.calls_named("revoke_chat_invite_link")[0]["invite_link"] == "https://t.me/+old"
+    assert msg.last_text == texts.PAYMENT_GRANTED_WITH_INVITE.format(invite_link="https://t.me/+invite")
+    payment = await payment_env.repository.get_payment(payment_id)
+    assert payment is not None
+    assert payment.status == PaymentStatus.GRANTED
+    assert payment.invite_link == "https://t.me/+invite"
 
 
 async def test_start_creates_new_attempt_after_terminal_status(payment_env) -> None:
@@ -263,15 +290,16 @@ async def test_status_granted_with_invite(payment_env) -> None:
     payment_id = str(DEFAULT_PAYMENT_ID)
     await payment_env.repository.create_payment(payment_id, "demo", 42, now=1000)
     await payment_env.repository.update_status(payment_id, PaymentStatus.GRANTED, now=1001)
-    await payment_env.repository.set_invite(payment_id, "https://t.me/+invite", 5000, now=1002)
+    await payment_env.repository.set_invite(payment_id, "https://t.me/+invite", FUTURE_EXPIRY, now=1002)
     msg = FakeMessage(user_id=42)
 
     await _status(msg, payment_env)
 
     assert msg.last_text == texts.PAYMENT_GRANTED_WITH_INVITE.format(invite_link="https://t.me/+invite")
+    assert payment_env.bot.calls == []
 
 
-async def test_status_granted_without_invite(payment_env) -> None:
+async def test_status_granted_without_invite_creates_invite(payment_env) -> None:
     payment_id = str(DEFAULT_PAYMENT_ID)
     await payment_env.repository.create_payment(payment_id, "demo", 42, now=1000)
     await payment_env.repository.update_status(payment_id, PaymentStatus.GRANTED, now=1001)
@@ -279,10 +307,10 @@ async def test_status_granted_without_invite(payment_env) -> None:
 
     await _status(msg, payment_env)
 
-    assert msg.last_text == texts.PAYMENT_GRANTED_NO_INVITE
+    assert msg.last_text == texts.PAYMENT_GRANTED_WITH_INVITE.format(invite_link="https://t.me/+invite")
 
 
-async def test_status_paid(payment_env) -> None:
+async def test_status_paid_creates_invite(payment_env) -> None:
     payment_id = str(DEFAULT_PAYMENT_ID)
     await payment_env.repository.create_payment(payment_id, "demo", 42, now=1000)
     await payment_env.repository.update_status(payment_id, PaymentStatus.PAID, now=1001)
@@ -290,7 +318,22 @@ async def test_status_paid(payment_env) -> None:
 
     await _status(msg, payment_env)
 
-    assert msg.last_text == texts.PAYMENT_PAID
+    assert msg.last_text == texts.PAYMENT_GRANTED_WITH_INVITE.format(invite_link="https://t.me/+invite")
+
+
+async def test_status_invite_creation_failure_shows_error(payment_env) -> None:
+    payment_id = str(DEFAULT_PAYMENT_ID)
+    await payment_env.repository.create_payment(payment_id, "demo", 42, now=1000)
+    await payment_env.repository.update_status(payment_id, PaymentStatus.PAID, now=1001)
+    payment_env.bot.create_error = RuntimeError("telegram down")
+    msg = FakeMessage(user_id=42)
+
+    await _status(msg, payment_env)
+
+    assert msg.last_text == texts.INVITE_FAILED
+    payment = await payment_env.repository.get_payment(payment_id)
+    assert payment is not None
+    assert payment.status == PaymentStatus.PAID
 
 
 @pytest.mark.parametrize(
