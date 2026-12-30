@@ -18,6 +18,7 @@ from src.api.client import (
 from src.core.config import Settings
 from src.handlers import texts
 from src.repository import Payment, PaymentStatus
+from src.services.invites import InviteError, InviteService
 from src.services.payments import LinkInactiveError, LinkNotOwnedError, PaymentService, PaymentServiceError
 
 router = Router(name="user")
@@ -57,12 +58,40 @@ def _granted_text(invite_link: str | None) -> str:
     return texts.PAYMENT_GRANTED_NO_INVITE
 
 
-async def _send_payment_state(message: Message, settings: Settings, payment: Payment) -> None:
+async def _ensure_invite_for_message(
+    message: Message,
+    payment: Payment,
+    invite_service: InviteService | None,
+) -> Payment | None:
+    if invite_service is None or payment.status not in (PaymentStatus.PAID, PaymentStatus.GRANTED):
+        return payment
+    try:
+        updated, _created = await invite_service.ensure_invite(payment)
+    except InviteError as exc:
+        logger.warning(
+            "invite_ensure_failed",
+            payment_id=payment.payment_id,
+            error_type=type(exc).__name__,
+        )
+        await message.answer(texts.INVITE_FAILED)
+        return None
+    return updated
+
+
+async def _send_payment_state(
+    message: Message,
+    settings: Settings,
+    payment: Payment,
+    invite_service: InviteService | None = None,
+) -> None:
     if payment.status == PaymentStatus.PENDING:
         await message.answer(
             texts.PAYMENT_PENDING,
             reply_markup=_payment_keyboard(settings, payment.payment_id),
         )
+        return
+    payment = await _ensure_invite_for_message(message, payment, invite_service)
+    if payment is None:
         return
     if payment.status == PaymentStatus.PAID:
         await message.answer(texts.PAYMENT_PAID)
@@ -93,6 +122,7 @@ async def handle_start(
     command: CommandObject,
     settings: Settings,
     payment_service: PaymentService,
+    invite_service: InviteService | None = None,
 ) -> None:
     """Handle /start and /start <slug>."""
     raw_args = (command.args or "").strip()
@@ -108,7 +138,7 @@ async def handle_start(
     except (PaymentServiceError, AneepayApiError) as exc:
         await _answer_payment_error(message, exc)
         return
-    await _send_payment_state(message, settings, payment)
+    await _send_payment_state(message, settings, payment, invite_service)
 
 
 @router.message(Command("status"))
@@ -116,6 +146,7 @@ async def handle_status(
     message: Message,
     settings: Settings,
     payment_service: PaymentService,
+    invite_service: InviteService | None = None,
 ) -> None:
     """Handle /status for the user's latest payment attempt."""
     user_id = _user_id(message)
@@ -125,4 +156,4 @@ async def handle_status(
     if payment is None:
         await message.answer(texts.NO_PAYMENTS)
         return
-    await _send_payment_state(message, settings, payment)
+    await _send_payment_state(message, settings, payment, invite_service)
