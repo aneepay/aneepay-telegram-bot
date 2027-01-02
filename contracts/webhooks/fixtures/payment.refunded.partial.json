@@ -1,0 +1,1 @@
+{"version":2,"event_id":"b2c3d4e5-6f70-4a8b-9c0d-1e2f3a4b5c6d","event_type":"payment.refunded","payment_id":"c2a93320-9226-4b0d-a2d3-67ed94bc9a6a","operation_id":"258748766334788156948299107725649681002","timestamp":"2026-12-21T10:45:00Z","refund_id":"refund_01HZXA9B0C1D2E3F4G5H6J7K8L","refund_amount":"4.000000","payment_amount":"10.000000","is_full":false}
