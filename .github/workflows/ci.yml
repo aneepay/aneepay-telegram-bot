@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync
+      - name: Ruff check
+        run: uv run ruff check .
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+  test:
+    name: Test (pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync
+      - name: Run tests
+        run: uv run pytest -v --cov --cov-report=xml
+      - name: Upload coverage on failure
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  contract-check:
+    name: Contract check (vendored webhooks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout bot repository
+        uses: actions/checkout@v7
+
+      - name: Read pinned contract commit
+        id: pin
+        run: echo "commit=$(tr -d '[:space:]' < contracts/PINNED_COMMIT)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout AneePay monorepo at pinned commit
+        uses: actions/checkout@v7
+        with:
+          repository: aneepay/aneepay-monorepo
+          ref: ${{ steps.pin.outputs.commit }}
+          path: _monorepo
+          token: ${{ secrets.ANEEPAY_MONOREPO_TOKEN || github.token }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync
+      - name: Compare vendored contract with pinned source
+        run: uv run python scripts/check_contract.py --source _monorepo/contracts/webhooks
+      - name: Run contract tests
+        run: uv run pytest tests/contract -v

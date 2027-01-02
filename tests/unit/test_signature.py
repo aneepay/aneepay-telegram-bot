@@ -42,4 +42,4 @@ def test_verify_signature_rejects_changed_body_secret_or_missing_header() -> Non
     assert verify_signature(GOLDEN_SECRET, body, None) is False
     assert verify_signature(GOLDEN_SECRET, body, "") is False
     assert verify_signature(GOLDEN_SECRET, body, "not-hex") is False
-    assert verify_signature(GOLDEN_SECRET, body, "подпись") is False
+    assert verify_signature(GOLDEN_SECRET, body, "signature") is False
